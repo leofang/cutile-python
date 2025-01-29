@@ -10,8 +10,7 @@ if (MSVC)
     # Default visibility is already hidden
     string(REPLACE "/EHsc" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
     set(cext_compile_flags /GR- /GS- /EHs- -DNDEBUG)
-    # /NODEFAULTLIB and /NOENTRY to disable dependency on runtime lib msvcrt.dll
-    set(cext_link_flags /NODEFAULTLIB /NOENTRY)
+    set(cext_link_flags "")
 else()
     set(cext_compile_flags -fno-exceptions -fno-rtti -fPIC -fvisibility=hidden)
     set(cext_link_flags ${cext_compile_flags})
@@ -36,19 +35,19 @@ add_library(_cext_static STATIC
     tile_kernel.cpp
     )
 
-target_compile_options(_cext_static PUBLIC ${cext_compile_flags} ${nostdlib_flags})
+target_compile_options(_cext_static PUBLIC ${cext_compile_flags})
 target_include_directories(_cext_static PRIVATE ${cext_include_dirs})
-target_link_options(_cext_static PUBLIC ${cext_link_flags} ${nostdlib_flags})
+target_link_options(_cext_static PUBLIC ${cext_link_flags})
 
 
 # Build a Python extension
 
 add_library(_cext MODULE module.cpp)
 
-target_compile_options(_cext PUBLIC ${cext_compile_flags} ${nostdlib_flags})
+target_compile_options(_cext PUBLIC ${cext_compile_flags})
 target_include_directories(_cext PRIVATE ${cext_include_dirs})
 target_link_libraries(_cext PUBLIC _cext_static ${Python_LIBRARIES})
-target_link_options(_cext PUBLIC ${cext_link_flags} ${nostdlib_flags})
+target_link_options(_cext PUBLIC ${cext_link_flags})
 
 set_target_properties(_cext PROPERTIES SKIP_BUILD_RPATH TRUE)
 
@@ -65,9 +64,9 @@ endif()
 
 add_library(_cext_shared SHARED module.cpp)
 target_link_libraries(_cext_shared _cext_static ${Python_LIBRARIES} ${asan_library})
-target_compile_options(_cext_shared PUBLIC ${cext_compile_flags} ${nostdlib_flags})
+target_compile_options(_cext_shared PUBLIC ${cext_compile_flags})
 target_include_directories(_cext_shared PRIVATE ${cext_include_dirs})
-target_link_options(_cext_shared PUBLIC ${cext_link_flags} ${nostdlib_flags} -Wl,--no-undefined)
+target_link_options(_cext_shared PUBLIC ${cext_link_flags} -Wl,--no-undefined)
 
 # Tests
 
