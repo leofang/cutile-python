@@ -30,6 +30,8 @@ static PyObject* g_mdspan_pyunicode;
 static PyObject* g_str_pyunicode;
 static PyObject* g_ndim_pyunicode;
 static PyObject* g_ptr_pyunicode;
+static PyObject* g_dtype_pyunicode;
+static PyObject* g_index_type_pyunicode;
 
 static PyTypeObject* g_torch_Tensor_type;
 static PyTypeObject* g_torch_cuda_Stream_type;
@@ -40,7 +42,7 @@ static PyObject* g_default_tile_context;
 // CuPy mdspan support (opt-in via CUTILE_CUPY_MDSPAN=1)
 static bool g_use_cupy_mdspan;
 static PyObject* g_cupy_int32;              // cupy.int32 dtype object
-static PyObject* g_cupy_mdspan_kwargs;      // pre-built {"index_type": cupy.int32}
+static PyObject* g_cupy_mdspan_kwnames;     // pre-built ("index_type",) for vectorcall
 
 #define FOREACH_TORCH_DTYPE(X) \
     X(bool, 8, 1, kDLBool) \
@@ -779,7 +781,7 @@ static Status arrayrepr_dlpack(PyObject* pyobj, Vec<Word>& dst, ArrayType& arrty
 static Status arrayrepr_cupy_mdspan(PyObject* pyobj, Vec<Word>& dst, ArrayType& arrtype) {
     // 1. Get dtype: try cached numpy dtype objects first (pointer compare),
     //    fall back to arr.dtype.str + parse_typestr() for unknown dtypes.
-    PyPtr dtype_attr = getattr(pyobj, "dtype");
+    PyPtr dtype_attr = steal(PyObject_GetAttr(pyobj, g_dtype_pyunicode));
     if (!dtype_attr) return ErrorRaised;
 
     DLDataType dtype_val;
@@ -800,19 +802,16 @@ static Status arrayrepr_cupy_mdspan(PyObject* pyobj, Vec<Word>& dst, ArrayType& 
     int32_t ndim = static_cast<int32_t>(ndim_l);
     ASSERT_NDIM(ndim);
 
-    // 3. Call arr.mdspan(index_type=cupy.int32)
-    PyPtr mdspan_method = steal(PyObject_GetAttr(pyobj, g_mdspan_pyunicode));
-    if (!mdspan_method) return ErrorRaised;
-
-    PyPtr empty_args = steal(PyTuple_New(0));
-    if (!empty_args) return ErrorRaised;
-
-    PyPtr mdspan_obj = steal(PyObject_Call(
-                mdspan_method.get(), empty_args.get(), g_cupy_mdspan_kwargs));
+    // 3. Call arr.mdspan(index_type=cupy.int32) via vectorcall (avoids
+    //    creating an empty args tuple and dict-based kwargs dispatch).
+    PyObject* vcall_args[] = {nullptr, pyobj, g_cupy_int32};
+    PyPtr mdspan_obj = steal(PyObject_VectorcallMethod(
+                g_mdspan_pyunicode, &vcall_args[1],
+                1 | PY_VECTORCALL_ARGUMENTS_OFFSET,
+                g_cupy_mdspan_kwnames));
     if (!mdspan_obj) return ErrorRaised;
 
     // 4. Get the packed buffer address via CPointer.ptr (cdef readonly attribute).
-    //    Returns a Python int holding the host pointer to the packed mdspan data.
     PyPtr ptr_pyobj = steal(PyObject_GetAttr(mdspan_obj.get(), g_ptr_pyunicode));
     if (!ptr_pyobj) return ErrorRaised;
     void* packed = PyLong_AsVoidPtr(ptr_pyobj.get());
@@ -1870,12 +1869,11 @@ static void try_get_cupy_globals() {
         return;
     }
 
-    g_cupy_mdspan_kwargs = PyDict_New();
-    if (!g_cupy_mdspan_kwargs) {
+    g_cupy_mdspan_kwnames = PyTuple_Pack(1, g_index_type_pyunicode);
+    if (!g_cupy_mdspan_kwnames) {
         g_use_cupy_mdspan = false;
         return;
     }
-    PyDict_SetItemString(g_cupy_mdspan_kwargs, "index_type", g_cupy_int32);
 
     // Cache numpy dtype singleton instances for fast dtype lookup via pointer
     // comparison. arr.dtype returns a cached singleton for built-in types, so
@@ -1943,6 +1941,8 @@ Status tile_kernel_init(PyObject* m) {
     INIT_STRING_CONSTANT(str);
     INIT_STRING_CONSTANT(ndim);
     INIT_STRING_CONSTANT(ptr);
+    INIT_STRING_CONSTANT(dtype);
+    INIT_STRING_CONSTANT(index_type);
 
     g_stream_buffer_pool_by_ctx_id = new StreamBufferPoolMap();
 
