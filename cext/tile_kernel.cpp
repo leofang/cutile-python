@@ -43,6 +43,7 @@ static PyObject* g_default_tile_context;
 static bool g_use_cupy_mdspan;
 static PyObject* g_cupy_int32;              // cupy.int32 dtype object
 static PyObject* g_cupy_mdspan_kwnames;     // pre-built ("index_type",) for vectorcall
+static Py_ssize_t g_cupy_cpointer_ptr_offset = -1;  // byte offset of CPointer.ptr; -1 = not calibrated
 
 #define FOREACH_TORCH_DTYPE(X) \
     X(bool, 8, 1, kDLBool) \
@@ -811,13 +812,28 @@ static Status arrayrepr_cupy_mdspan(PyObject* pyobj, Vec<Word>& dst, ArrayType& 
                 g_cupy_mdspan_kwnames));
     if (!mdspan_obj) return ErrorRaised;
 
-    // 4. Get the packed buffer address via CPointer.ptr (cdef readonly attribute).
-    PyPtr ptr_pyobj = steal(PyObject_GetAttr(mdspan_obj.get(), g_ptr_pyunicode));
-    if (!ptr_pyobj) return ErrorRaised;
-    void* packed = PyLong_AsVoidPtr(ptr_pyobj.get());
-    if (!packed) {
-        if (PyErr_Occurred()) return ErrorRaised;
-        return raise(PyExc_RuntimeError, "mdspan CPointer has null ptr");
+    // 4. Get the packed buffer address from CPointer.ptr.
+    //    After the first call, we read directly via cached struct offset,
+    //    bypassing PyObject_GetAttr + PyLong_AsVoidPtr overhead.
+    void* packed;
+    if (g_cupy_cpointer_ptr_offset >= 0) {
+        packed = reinterpret_cast<void*>(*reinterpret_cast<intptr_t*>(
+            reinterpret_cast<char*>(mdspan_obj.get()) + g_cupy_cpointer_ptr_offset));
+    } else {
+        PyPtr ptr_pyobj = steal(PyObject_GetAttr(mdspan_obj.get(), g_ptr_pyunicode));
+        if (!ptr_pyobj) return ErrorRaised;
+        packed = PyLong_AsVoidPtr(ptr_pyobj.get());
+        if (!packed) {
+            if (PyErr_Occurred()) return ErrorRaised;
+            return raise(PyExc_RuntimeError, "mdspan CPointer has null ptr");
+        }
+        // Calibrate: verify the expected offset and cache it.
+        intptr_t expected = reinterpret_cast<intptr_t>(packed);
+        Py_ssize_t candidate = static_cast<Py_ssize_t>(sizeof(PyObject));
+        if (*reinterpret_cast<intptr_t*>(
+                reinterpret_cast<char*>(mdspan_obj.get()) + candidate) == expected) {
+            g_cupy_cpointer_ptr_offset = candidate;
+        }
     }
 
     // 5. Read from the packed buffer:

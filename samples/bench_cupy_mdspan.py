@@ -37,13 +37,15 @@ def bench_launch(stream, grid, kernel, args, warmup=50, repeat=500):
     cp.cuda.Device().synchronize()
 
     # Timed region
-    t0 = time.perf_counter()
+    t = 0.
     for _ in range(repeat):
+        t0 = time.perf_counter()
         ct.launch(stream, grid, kernel, args)
-    cp.cuda.Device().synchronize()
-    t1 = time.perf_counter()
+        t1 = time.perf_counter()
+        t += t1 - t0
+        cp.cuda.Device().synchronize()
 
-    return (t1 - t0) / repeat
+    return t / repeat
 
 
 def diagnose_mdspan(arr, label):
