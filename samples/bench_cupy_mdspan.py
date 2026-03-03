@@ -5,7 +5,8 @@
 """
 Benchmark: CuPy array kernel argument preparation overhead.
 
-Compares DLPack (default) vs mdspan path for CuPy arrays passed to cuTile launch().
+Compares DLPack (default) vs mdspan vs tile_arg paths for CuPy arrays
+passed to cuTile launch().
 
 Usage:
     # Default DLPack path:
@@ -13,30 +14,51 @@ Usage:
 
     # mdspan path:
     CUTILE_CUPY_MDSPAN=1 python samples/bench_cupy_mdspan.py
+
+    # tile_arg path:
+    CUTILE_CUPY_TILE_ARG=1 python samples/bench_cupy_mdspan.py
 """
 
 import os
 import time
+import numpy as np
 import cupy as cp
 import cuda.tile as ct
 
 
 @ct.kernel
-def vector_add(a, b, c, tile_size: ct.Constant[int]):
+def add_1d(a, b, c, ts: ct.Constant[int]):
     pid = ct.bid(0)
-    a_tile = ct.load(a, index=(pid,), shape=(tile_size,))
-    b_tile = ct.load(b, index=(pid,), shape=(tile_size,))
-    ct.store(c, index=(pid,), tile=a_tile + b_tile)
+    at = ct.load(a, index=(pid,), shape=(ts,))
+    bt = ct.load(b, index=(pid,), shape=(ts,))
+    ct.store(c, index=(pid,), tile=at + bt)
+
+
+@ct.kernel
+def add_2d(a, b, c, t0: ct.Constant[int], t1: ct.Constant[int]):
+    i = ct.bid(0)
+    j = ct.bid(1)
+    at = ct.load(a, index=(i, j), shape=(t0, t1))
+    bt = ct.load(b, index=(i, j), shape=(t0, t1))
+    ct.store(c, index=(i, j), tile=at + bt)
+
+
+@ct.kernel
+def add_3d(a, b, c,
+           t0: ct.Constant[int], t1: ct.Constant[int], t2: ct.Constant[int]):
+    i = ct.bid(0)
+    j = ct.bid(1)
+    k = ct.bid(2)
+    at = ct.load(a, index=(i, j, k), shape=(t0, t1, t2))
+    bt = ct.load(b, index=(i, j, k), shape=(t0, t1, t2))
+    ct.store(c, index=(i, j, k), tile=at + bt)
 
 
 def bench_launch(stream, grid, kernel, args, warmup=50, repeat=500):
-    """Time repeated launch() calls, measuring host-side overhead."""
-    # Warmup: compile kernel + fill caches
     for _ in range(warmup):
         ct.launch(stream, grid, kernel, args)
     cp.cuda.Device().synchronize()
 
-    # Timed region
     t = 0.
     for _ in range(repeat):
         t0 = time.perf_counter()
@@ -44,83 +66,110 @@ def bench_launch(stream, grid, kernel, args, warmup=50, repeat=500):
         t1 = time.perf_counter()
         t += t1 - t0
         cp.cuda.Device().synchronize()
-
     return t / repeat
 
 
-def diagnose_mdspan(arr, label):
-    """Print mdspan buffer contents for debugging."""
-    import ctypes
-    m = arr.mdspan(index_type=cp.int32)
-    ptr_val = m.ptr
-    ndim = arr.ndim
-    buf_size = 8 + ndim * 2 * 4  # sizeof(void*) + ndim * 2 * sizeof(int32)
-    buf = (ctypes.c_char * buf_size).from_address(ptr_val)
-    raw = bytes(buf)
-    import struct
-    data_ptr = struct.unpack_from('P', raw, 0)[0]
-    shapes = [struct.unpack_from('i', raw, 8 + i*4)[0] for i in range(ndim)]
-    strides = [struct.unpack_from('i', raw, 8 + ndim*4 + i*4)[0] for i in range(ndim)]
-    cai_ptr = arr.__cuda_array_interface__['data'][0]
-    print(f"  {label}: mdspan.ptr={hex(ptr_val)}, data_ptr={hex(data_ptr)}, "
-          f"shape={shapes}, stride={strides}, CAI_ptr={hex(cai_ptr)}, "
-          f"match={'YES' if data_ptr == cai_ptr else 'NO'}")
+def check_correctness(stream, grid, kernel, args, a, b, c, label):
+    c[:] = 0
+    ct.launch(stream, grid, kernel, args)
+    cp.cuda.Device().synchronize()
+    np.testing.assert_allclose(cp.asnumpy(c), cp.asnumpy(a) + cp.asnumpy(b),
+                               rtol=1e-5)
+    print(f"  {label}: PASS")
+
+
+def bench_case(label, stream, grid, kernel, args, repeats=(500, 2000, 10000)):
+    for repeat in repeats:
+        us = bench_launch(stream, grid, kernel, args,
+                          warmup=100, repeat=repeat) * 1e6
+        print(f"  {label:20s} repeat={repeat:>6d}  {us:8.2f} us/launch")
 
 
 def main():
-    mode = "mdspan" if os.environ.get("CUTILE_CUPY_MDSPAN") == "1" else "dlpack"
+    if os.environ.get("CUTILE_CUPY_TILE_ARG") == "1":
+        mode = "tile_arg"
+    elif os.environ.get("CUTILE_CUPY_MDSPAN") == "1":
+        mode = "mdspan"
+    else:
+        mode = "dlpack"
     print(f"Mode: {mode}")
     print(f"CuPy version: {cp.__version__}")
     print()
 
-    vector_size = 2**12
-    tile_size = 2**4
-    grid = (ct.cdiv(vector_size, tile_size), 1, 1)
     stream = cp.cuda.get_current_stream()
-
     rng = cp.random.default_rng(42)
 
-    # --- 1D arrays (3 array args) ---
-    a1 = rng.random(vector_size, dtype=cp.float32)
-    b1 = rng.random(vector_size, dtype=cp.float32)
+    # --- 1D contiguous ---
+    n = 4096
+    ts1 = 16
+    a1 = rng.random(n, dtype=cp.float32)
+    b1 = rng.random(n, dtype=cp.float32)
     c1 = cp.zeros_like(a1)
-    args_1d = (a1, b1, c1, tile_size)
+    grid1 = (ct.cdiv(n, ts1), 1, 1)
+    args1 = (a1, b1, c1, ts1)
 
-    if mode == "mdspan":
-        print("Diagnostics:")
-        diagnose_mdspan(a1, "a1")
-        diagnose_mdspan(b1, "b1")
-        diagnose_mdspan(c1, "c1")
-        print()
+    # --- 1D non-contiguous (stride=2) ---
+    a1_full = rng.random(n * 2, dtype=cp.float32)
+    b1_full = rng.random(n * 2, dtype=cp.float32)
+    c1_full = cp.zeros(n * 2, dtype=cp.float32)
+    a1s, b1s, c1s = a1_full[::2], b1_full[::2], c1_full[::2]
+    args1s = (a1s, b1s, c1s, ts1)
 
-    # Correctness check
-    ct.launch(stream, grid, vector_add, args_1d)
-    cp.cuda.Device().synchronize()
-    expected = cp.asnumpy(a1) + cp.asnumpy(b1)
-    import numpy as np
-    np.testing.assert_allclose(cp.asnumpy(c1), expected, rtol=1e-5)
-    print("Correctness: PASS")
-
-    # Benchmark
-    for repeat in [500, 2000, 10000]:
-        us = bench_launch(stream, grid, vector_add, args_1d,
-                          warmup=100, repeat=repeat) * 1e6
-        print(f"  1D vec_add  repeat={repeat:>6d}  {us:8.2f} us/launch")
-
-    # --- 2D arrays (3 array args) ---
-    rows, cols = 256, 16
-    tile_size_2d = 16
-    grid_2d = (ct.cdiv(rows * cols, tile_size_2d), 1, 1)
-    a2 = rng.random(rows * cols, dtype=cp.float32)
-    b2 = rng.random(rows * cols, dtype=cp.float32)
+    # --- 2D contiguous ---
+    rows, cols = 64, 64
+    t2 = (8, 8)
+    a2 = rng.random((rows, cols), dtype=cp.float32)
+    b2 = rng.random((rows, cols), dtype=cp.float32)
     c2 = cp.zeros_like(a2)
-    args_2d = (a2, b2, c2, tile_size_2d)
+    grid2 = (ct.cdiv(rows, t2[0]), ct.cdiv(cols, t2[1]), 1)
+    args2 = (a2, b2, c2, t2[0], t2[1])
 
-    for repeat in [500, 2000, 10000]:
-        us = bench_launch(stream, grid_2d, vector_add, args_2d,
-                          warmup=100, repeat=repeat) * 1e6
-        print(f"  2D-flat     repeat={repeat:>6d}  {us:8.2f} us/launch")
+    # --- 2D non-contiguous (stride=2 on both dims) ---
+    a2_full = rng.random((rows * 2, cols * 2), dtype=cp.float32)
+    b2_full = rng.random((rows * 2, cols * 2), dtype=cp.float32)
+    c2_full = cp.zeros((rows * 2, cols * 2), dtype=cp.float32)
+    a2s, b2s, c2s = a2_full[::2, ::2], b2_full[::2, ::2], c2_full[::2, ::2]
+    args2s = (a2s, b2s, c2s, t2[0], t2[1])
 
+    # --- 3D contiguous ---
+    d0, d1, d2 = 16, 16, 16
+    t3 = (4, 4, 4)
+    a3 = rng.random((d0, d1, d2), dtype=cp.float32)
+    b3 = rng.random((d0, d1, d2), dtype=cp.float32)
+    c3 = cp.zeros_like(a3)
+    grid3 = (ct.cdiv(d0, t3[0]), ct.cdiv(d1, t3[1]), ct.cdiv(d2, t3[2]))
+    args3 = (a3, b3, c3, t3[0], t3[1], t3[2])
+
+    # --- 3D non-contiguous (stride=2 on all dims) ---
+    a3_full = rng.random((d0 * 2, d1 * 2, d2 * 2), dtype=cp.float32)
+    b3_full = rng.random((d0 * 2, d1 * 2, d2 * 2), dtype=cp.float32)
+    c3_full = cp.zeros((d0 * 2, d1 * 2, d2 * 2), dtype=cp.float32)
+    a3s = a3_full[::2, ::2, ::2]
+    b3s = b3_full[::2, ::2, ::2]
+    c3s = c3_full[::2, ::2, ::2]
+    args3s = (a3s, b3s, c3s, t3[0], t3[1], t3[2])
+
+    # --- Correctness ---
+    print("Correctness:")
+    check_correctness(stream, grid1, add_1d, args1, a1, b1, c1, "1D contig")
+    check_correctness(stream, grid1, add_1d, args1s, a1s, b1s, c1s,
+                      "1D stride=2")
+    check_correctness(stream, grid2, add_2d, args2, a2, b2, c2, "2D contig")
+    check_correctness(stream, grid2, add_2d, args2s, a2s, b2s, c2s,
+                      "2D stride=2")
+    check_correctness(stream, grid3, add_3d, args3, a3, b3, c3, "3D contig")
+    check_correctness(stream, grid3, add_3d, args3s, a3s, b3s, c3s,
+                      "3D stride=2")
+    print()
+
+    # --- Benchmarks ---
+    print("Benchmarks:")
+    bench_case("1D contig", stream, grid1, add_1d, args1)
+    bench_case("1D stride=2", stream, grid1, add_1d, args1s)
+    bench_case("2D contig", stream, grid2, add_2d, args2)
+    bench_case("2D stride=2", stream, grid2, add_2d, args2s)
+    bench_case("3D contig", stream, grid3, add_3d, args3)
+    bench_case("3D stride=2", stream, grid3, add_3d, args3s)
     print()
     print("Done.")
 
