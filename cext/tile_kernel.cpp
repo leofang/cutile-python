@@ -32,6 +32,7 @@ static PyObject* g_ndim_pyunicode;
 static PyObject* g_ptr_pyunicode;
 static PyObject* g_dtype_pyunicode;
 static PyObject* g_index_type_pyunicode;
+static PyObject* g_tile_arg_pyunicode;
 
 static PyTypeObject* g_torch_Tensor_type;
 static PyTypeObject* g_torch_cuda_Stream_type;
@@ -44,6 +45,9 @@ static bool g_use_cupy_mdspan;
 static PyObject* g_cupy_int32;              // cupy.int32 dtype object
 static PyObject* g_cupy_mdspan_kwnames;     // pre-built ("index_type",) for vectorcall
 static Py_ssize_t g_cupy_cpointer_ptr_offset = -1;  // byte offset of CPointer.ptr; -1 = not calibrated
+
+// CuPy tile_arg support (opt-in via CUTILE_CUPY_TILE_ARG=1)
+static bool g_use_cupy_tile_arg;
 
 #define FOREACH_TORCH_DTYPE(X) \
     X(bool, 8, 1, kDLBool) \
@@ -267,6 +271,8 @@ enum class PythonArgKind {
     CudaArray,
     // A cupy.ndarray accessed via .mdspan(index_type=cupy.int32)
     CupyMdspan,
+    // A cupy.ndarray accessed via .tile_arg() (8-byte Word-aligned slots)
+    CupyTileArg,
     // Python `int`,
     PyLong,
     // Python `float`
@@ -300,9 +306,12 @@ static Result<std::pair<PythonArgKind, ParameterKind>> classify_arg(PyObject* ar
             return {{PythonArgKind::TorchTensorDlpack, ParameterKind::Array}};
     }
 
-    if (g_use_cupy_mdspan && g_cupy_ndarray_type
-            && PyObject_TypeCheck(arg, g_cupy_ndarray_type))
-        return {{PythonArgKind::CupyMdspan, ParameterKind::Array}};
+    if (g_cupy_ndarray_type && PyObject_TypeCheck(arg, g_cupy_ndarray_type)) {
+        if (g_use_cupy_tile_arg)
+            return {{PythonArgKind::CupyTileArg, ParameterKind::Array}};
+        if (g_use_cupy_mdspan)
+            return {{PythonArgKind::CupyMdspan, ParameterKind::Array}};
+    }
 
     if (PyObject_HasAttr(arg, g___dlpack___pyunicode))
         return {{PythonArgKind::DlpackArray, ParameterKind::Array}};
@@ -856,6 +865,71 @@ static Status arrayrepr_cupy_mdspan(PyObject* pyobj, Vec<Word>& dst, ArrayType& 
 }
 
 
+static Status arrayrepr_cupy_tile_arg(PyObject* pyobj, Vec<Word>& dst, ArrayType& arrtype) {
+    // 1. Get dtype.
+    PyPtr dtype_attr = steal(PyObject_GetAttr(pyobj, g_dtype_pyunicode));
+    if (!dtype_attr) return ErrorRaised;
+
+    DLDataType dtype_val;
+    if (!dtype_from_numpy_dtype(dtype_attr.get(), dtype_val)) {
+        PyErr_Clear();
+        PyPtr typestr = steal(PyObject_GetAttr(dtype_attr.get(), g_str_pyunicode));
+        if (!typestr) return ErrorRaised;
+        Result<DLDataType> parsed = parse_typestr(typestr.get());
+        if (!parsed.is_ok()) return ErrorRaised;
+        dtype_val = *parsed;
+    }
+
+    // 2. Get ndim via arr.ndim.
+    PyPtr ndim_obj = steal(PyObject_GetAttr(pyobj, g_ndim_pyunicode));
+    if (!ndim_obj) return ErrorRaised;
+    long ndim_l = PyLong_AsLong(ndim_obj.get());
+    if (ndim_l == -1 && PyErr_Occurred()) return ErrorRaised;
+    int32_t ndim = static_cast<int32_t>(ndim_l);
+    ASSERT_NDIM(ndim);
+
+    // 3. Call arr.tile_arg() — no arguments needed.
+    PyObject* vcall_args[] = {nullptr, pyobj};
+    PyPtr tile_arg_obj = steal(PyObject_VectorcallMethod(
+                g_tile_arg_pyunicode, &vcall_args[1],
+                1 | PY_VECTORCALL_ARGUMENTS_OFFSET,
+                nullptr));
+    if (!tile_arg_obj) return ErrorRaised;
+
+    // 4. Read CPointer.ptr via cached struct offset (or Python API fallback).
+    void* packed;
+    if (g_cupy_cpointer_ptr_offset >= 0) {
+        packed = reinterpret_cast<void*>(*reinterpret_cast<intptr_t*>(
+            reinterpret_cast<char*>(tile_arg_obj.get()) + g_cupy_cpointer_ptr_offset));
+    } else {
+        PyPtr ptr_pyobj = steal(PyObject_GetAttr(tile_arg_obj.get(), g_ptr_pyunicode));
+        if (!ptr_pyobj) return ErrorRaised;
+        packed = PyLong_AsVoidPtr(ptr_pyobj.get());
+        if (!packed) {
+            if (PyErr_Occurred()) return ErrorRaised;
+            return raise(PyExc_RuntimeError, "tile_arg CPointer has null ptr");
+        }
+        intptr_t expected = reinterpret_cast<intptr_t>(packed);
+        Py_ssize_t candidate = static_cast<Py_ssize_t>(sizeof(PyObject));
+        if (*reinterpret_cast<intptr_t*>(
+                reinterpret_cast<char*>(tile_arg_obj.get()) + candidate) == expected) {
+            g_cupy_cpointer_ptr_offset = candidate;
+        }
+    }
+
+    // 5. The tile_arg buffer is already in Vec<Word> layout:
+    //    [void* data_ptr : 8B][int64 shape... : 8B each][int64 stride... : 8B each]
+    size_t n_words = 1 + 2 * static_cast<size_t>(ndim);
+    size_t old_size = dst.size();
+    dst.resize(old_size + n_words);
+    mem_copy(&dst[old_size], packed, n_words * sizeof(Word));
+
+    arrtype.dtype = dtype_val;
+    arrtype.ndim = ndim;
+    return OK;
+}
+
+
 typedef Status(*ArrayReprFunc)(PyObject*, Vec<Word>&, ArrayType&);
 
 
@@ -919,6 +993,8 @@ static Status get_array_repr(PythonArgKind kind, PyObject* pyobj, Vec<Word>& dst
             return arrayrepr_dlpack(pyobj, dst, arrtype);
         case PythonArgKind::CupyMdspan:
             return arrayrepr_cupy_mdspan(pyobj, dst, arrtype);
+        case PythonArgKind::CupyTileArg:
+            return arrayrepr_cupy_tile_arg(pyobj, dst, arrtype);
         case PythonArgKind::CudaArray:
             return arrayrepr_cuda_array_iface(pyobj, dst, arrtype);
         default:
@@ -1018,6 +1094,10 @@ static Status extract_cuda_args(const DriverApi* driver,
             break;
         case PythonArgKind::CupyMdspan:
             if (!extract_array<arrayrepr_cupy_mdspan>(driver, pyobj, helper))
+                return ErrorRaised;
+            break;
+        case PythonArgKind::CupyTileArg:
+            if (!extract_array<arrayrepr_cupy_tile_arg>(driver, pyobj, helper))
                 return ErrorRaised;
             break;
         case PythonArgKind::CudaArray:
@@ -1872,23 +1952,32 @@ static void try_get_cupy_globals() {
         }
     }
 
-    // Set up mdspan support if CUTILE_CUPY_MDSPAN=1
-    const char* env = getenv("CUTILE_CUPY_MDSPAN");
-    g_use_cupy_mdspan = env && env[0] == '1';
-    if (!g_use_cupy_mdspan || !g_cupy_ndarray_type)
+    // Check which CuPy array path to use (tile_arg takes priority over mdspan).
+    const char* tile_arg_env = getenv("CUTILE_CUPY_TILE_ARG");
+    g_use_cupy_tile_arg = tile_arg_env && tile_arg_env[0] == '1'
+                          && g_cupy_ndarray_type;
+
+    const char* mdspan_env = getenv("CUTILE_CUPY_MDSPAN");
+    g_use_cupy_mdspan = mdspan_env && mdspan_env[0] == '1'
+                        && g_cupy_ndarray_type && !g_use_cupy_tile_arg;
+
+    if (!g_use_cupy_mdspan && !g_use_cupy_tile_arg)
         return;
 
-    if (PyPtr cupy_int32 = try_getattr(cupy, "int32")) {
-        g_cupy_int32 = cupy_int32.release();
-    } else {
-        g_use_cupy_mdspan = false;
-        return;
-    }
+    // Set up mdspan-specific globals (only needed for the mdspan path).
+    if (g_use_cupy_mdspan) {
+        if (PyPtr cupy_int32 = try_getattr(cupy, "int32")) {
+            g_cupy_int32 = cupy_int32.release();
+        } else {
+            g_use_cupy_mdspan = false;
+            return;
+        }
 
-    g_cupy_mdspan_kwnames = PyTuple_Pack(1, g_index_type_pyunicode);
-    if (!g_cupy_mdspan_kwnames) {
-        g_use_cupy_mdspan = false;
-        return;
+        g_cupy_mdspan_kwnames = PyTuple_Pack(1, g_index_type_pyunicode);
+        if (!g_cupy_mdspan_kwnames) {
+            g_use_cupy_mdspan = false;
+            return;
+        }
     }
 
     // Cache numpy dtype singleton instances for fast dtype lookup via pointer
@@ -1959,6 +2048,7 @@ Status tile_kernel_init(PyObject* m) {
     INIT_STRING_CONSTANT(ptr);
     INIT_STRING_CONSTANT(dtype);
     INIT_STRING_CONSTANT(index_type);
+    INIT_STRING_CONSTANT(tile_arg);
 
     g_stream_buffer_pool_by_ctx_id = new StreamBufferPoolMap();
 
